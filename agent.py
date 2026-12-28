@@ -20,11 +20,12 @@ from build_graph import build_after, build_before, node_id
 
 load_dotenv(Path(__file__).parent / ".env")
 MODEL = os.getenv("CLAUDE_MODEL", "claude-opus-5-6")
+WAIT = 60  # AI의 답을 기다리는 시간(초). 넘으면 두 번까지만 다시 시도하고 멈춘다
 
 
 def ask_claude(system, text, schema=None):
     """Claude를 한 번 부른다. schema를 주면 그 모양에 맞춘 값을, 아니면 글을 돌려준다."""
-    client = anthropic.Anthropic()  # .env의 ANTHROPIC_API_KEY를 읽는다
+    client = anthropic.Anthropic(timeout=WAIT, max_retries=2)  # .env의 ANTHROPIC_API_KEY를 읽는다
     options = dict(model=MODEL, max_tokens=16000, system=system, messages=[{"role": "user", "content": text}],
                    output_config={"effort": "low"},  # 간단한 일이라 짧게 생각하게 한다
                    betas=["server-side-fallback-2026-07-01"], fallbacks="default")  # 거절되면 다른 Claude 모델이 이어받는다
