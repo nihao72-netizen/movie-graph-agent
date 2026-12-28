@@ -53,6 +53,7 @@ class State(TypedDict, total=False):
     edges: list     # triples와 같은 선을 그래프의 (노드, 노드, 관계)로 적은 것. 그림을 그릴 때 쓴다
     notes: list     # 답에 꼭 밝혀야 할 점
     answer: str     # 최종 답
+    check: str      # AI가 쓴 답을 검사한 결과
 
 
 # ---------- ① 질문 이해 (AI) ----------
@@ -211,6 +212,16 @@ def make_search(g):
         d = g.nodes[f]
         return {"id": f, "title": d["name"], "critic": d.get("critic"), "audience": d.get("audience"), "label": scores(d)}
 
+    def left_out(rows, keys, order, notes):
+        """한쪽 점수가 없어 순위에서 빠진 영화를, 있는 점수의 순서로 세 편까지 알려 준다."""
+        for no, no_ko, has, has_ko, unit in (("critic", "평론가", "audience", "관객", "점"), ("audience", "관객", "critic", "평론가", "%")):
+            out = [r for r in rows if r[no] is None and r[has] is not None]
+            if no in keys and out:
+                out.sort(key=lambda r: r[has], reverse=order == "high")
+                names = ", ".join(f"{r['title']}({r[has]}{unit})" for r in out[:3])
+                notes.append(f"{no_ko} 점수가 없어 순위에서 빠진 영화가 {len(out)}편 있다. "
+                             f"그중 {has_ko} 점수가 가장 {'높은' if order == 'high' else '낮은'} 영화: {names}")
+
     def rank(films, c, notes):
         rows = [row(f) for f in sorted(films)]
         if not rows:
@@ -231,6 +242,8 @@ def make_search(g):
             notes.append(f"조건에 맞는 영화 {len(rows)}편은 찾았지만 이 그래프에 점수가 없어 순위를 정할 수 없다")
             return rows[:TOP]
         lowest_two = c["score"] == "both" and c["order"] == "low"
+        if not lowest_two:
+            left_out(rows, keys, c["order"], notes)
         if len(ready) < len(rows) and not lowest_two:
             notes.append(f"조건에 맞는 {len(rows)}편 중 {'두 점수가 다 있는' if c['score'] == 'both' else '점수가 있는'} {len(ready)}편 안에서 골랐다")
 
@@ -265,20 +278,65 @@ def make_search(g):
     return search
 
 
-# ---------- ③ 답 쓰기 (AI) ----------
-def write(state: State):
-    facts = {"조건": state["cond"], "찾은 영화": [{k: v for k, v in r.items() if k != "id"} for r in state["rows"]],
-             "따라간 사실": state["triples"], "꼭 밝힐 점": state["notes"]}
-    answer = ask_claude(
-        "영화를 고르는 사람에게 존댓말로 짧게 답하라. 아래 '사실'에 있는 것만 쓰고, 네가 아는 영화 지식은 절대 덧붙이지 마라.\n"
-        "- 평론가 점수는 로튼토마토의 %(좋게 본 평론가 비율), 관객 점수는 IMDb 10점 만점이다.\n"
-        "- 조건의 score가 both이면 label(둘 다 높음, 평론가만 높음, 관객만 높음)별로 나누어 보여 준다. "
-        "critic이나 audience이면 준 순서 그대로 보여 준다.\n"
-        "- 여기 있는 영화는 조건에 맞는 영화의 일부일 수 있다. '그런 영화는 없다'처럼 전체를 단정하지 마라.\n"
-        "- 물어본 장르가 한 출처에만 있으면 '원래 그래프에서는 코미디, OMDb에서는 드라마·스릴러'처럼 출처를 밝힌다.\n"
-        "- '꼭 밝힐 점'은 빠뜨리지 않는다. 점수가 없다고 되어 있으면 순위를 매기지 않는다.",
-        f"질문: {state['question']}\n\n사실:\n{json.dumps(facts, ensure_ascii=False)}")
-    return {"answer": answer}
+# ---------- ③ 답 쓰기 (AI)와 답 검사 (코드) ----------
+def find_mistake(answer, rows, facts, names):
+    """AI가 쓴 답에 찾은 사실과 다른 점수나 이름이 있으면 그 내용을, 없으면 None을 돌려준다.
+
+    점수와 이름만 본다. 문장의 뜻이 맞는지는 확인하지 못한다.
+    """
+    def numbers(text):
+        percent = {float(n) for n in re.findall(r"(\d+(?:\.\d+)?)\s*%", text)}
+        point = {float(n) for n in re.findall(r"(?<![\d.])(\d\.\d|\d+(?=\s*점(?!\s*만점)))(?!\d|\s*%)", text)}
+        return percent, point
+
+    always = [a | b for a, b in zip(numbers(facts["질문"] + " ".join(facts["꼭 밝힐 점"])),
+                                    ({float(CRITIC_HIGH)}, {float(AUDIENCE_HIGH)}))]
+    for line in answer.splitlines():
+        here = [r for r in rows if r["title"] in line] or rows  # 영화 이름이 있는 줄은 그 영화의 점수만 허용한다
+        for found, ok, key in zip(numbers(line), always, ("critic", "audience")):
+            wrong = found - ok - {float(r[key]) for r in here if r[key] is not None}
+            if wrong:
+                return f"점수 {sorted(wrong)[0]:g}"
+    known = json.dumps(facts, ensure_ascii=False)
+    bold = set(re.findall(r"\*\*(.+?)\*\*", answer))
+    # 두 글자 이름은 '공유'처럼 흔한 낱말과 헷갈려, 굵게 쓴 것만 본다
+    stranger = next((n for n in names if n not in known and (n in bold or len(n) > 2 and n in answer)), None)
+    return f"이름 '{stranger}'" if stranger else None
+
+
+def plain_answer(rows, notes):
+    """AI의 답을 버렸을 때 코드가 대신 쓰는 답"""
+    def line(r):
+        critic = "없음" if r["critic"] is None else f"{r['critic']}%"
+        audience = "없음" if r["audience"] is None else f"{r['audience']}점"
+        return f"- **{r['title']}**: 평론가 {critic}, 관객 {audience}"
+    return "\n".join(["찾은 영화입니다.", "", *map(line, rows), "", *(f"- 참고: {n}" for n in notes)])
+
+
+def make_write(g):
+    names = [d["name"] for _, d in g.nodes(data=True) if d["kind"] in ("Film", "Person")]
+
+    def write(state: State):
+        facts = {"질문": state["question"], "조건": state["cond"],
+                 "찾은 영화": [{k: v for k, v in r.items() if k != "id"} for r in state["rows"]],
+                 "따라간 사실": state["triples"], "꼭 밝힐 점": state["notes"]}
+        answer = ask_claude(
+            "영화를 고르는 사람에게 존댓말로 짧게 답하라. 아래 '사실'에 있는 것만 쓰고, 네가 아는 영화 지식은 절대 덧붙이지 마라.\n"
+            "- 평론가 점수는 로튼토마토의 %(좋게 본 평론가 비율), 관객 점수는 IMDb 10점 만점이다.\n"
+            "- 조건의 score가 both이면 label(둘 다 높음, 평론가만 높음, 관객만 높음)별로 나누어 보여 준다. "
+            "critic이나 audience이면 준 순서 그대로 보여 준다.\n"
+            "- 여기 있는 영화는 조건에 맞는 영화의 일부일 수 있다. '그런 영화는 없다'처럼 전체를 단정하지 마라.\n"
+            "- 물어본 장르가 한 출처에만 있으면 '원래 그래프에서는 코미디, OMDb에서는 드라마·스릴러'처럼 출처를 밝힌다.\n"
+            "- '꼭 밝힐 점'은 빠뜨리지 않는다. 점수가 없어 순위에서 빠진 영화는 이름과 점수까지 알려 준다. "
+            "점수가 없다고 되어 있으면 순위를 매기지 않는다.",
+            f"질문: {state['question']}\n\n사실:\n{json.dumps(facts, ensure_ascii=False)}")
+        mistake = find_mistake(answer, state["rows"], facts, names)
+        if mistake:
+            return {"answer": plain_answer(state["rows"], state["notes"]),
+                    "check": f"AI가 쓴 답을 버리고, 코드가 찾은 결과를 그대로 보여 줍니다. (찾은 사실에 없는 내용: {mistake})"}
+        return {"answer": answer, "check": "AI가 쓴 답의 점수와 이름이 찾은 사실과 맞는지 코드로 확인했습니다."}
+
+    return write
 
 
 def not_found(state: State):
@@ -293,7 +351,7 @@ def build_agent(graph):
     flow = StateGraph(State)
     flow.add_node("understand", understand)
     flow.add_node("search", make_search(graph))
-    flow.add_node("write", write)
+    flow.add_node("write", make_write(graph))
     flow.add_node("not_found", not_found)
     flow.add_edge(START, "understand")
     flow.add_edge("understand", "search")

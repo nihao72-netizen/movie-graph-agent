@@ -40,6 +40,8 @@ if asked and question.strip():
 
     st.subheader("1. 답변")
     st.markdown(result["answer"])
+    if result.get("check"):
+        st.caption(result["check"])
 
     if result["rows"]:
         st.subheader("2. 찾은 영화")
